@@ -1,0 +1,121 @@
+name: CML Migration
+
+on:
+  workflow_dispatch:
+    inputs:
+      sourceOrg:
+        description: Source Org
+        type: choice
+        required: true
+        options:
+          - DEVRC
+          - DEVPRO
+      targetOrg:
+        description: Target Org
+        type: choice
+        required: true
+        default: DEVPRO
+        options:
+          - DEVRC
+          - DEVPRO
+      developerName:
+        description: CML Developer Name
+        type: string
+        required: true
+
+concurrency:
+  group: cml-migration-${{ inputs.targetOrg }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  migrate-cml:
+    name: ${{ inputs.developerName }} | ${{ inputs.sourceOrg }} -> ${{ inputs.targetOrg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ inputs.targetOrg }}
+
+    steps:
+      - name: Validate inputs
+        env:
+          SOURCE_ORG: ${{ inputs.sourceOrg }}
+          TARGET_ORG: ${{ inputs.targetOrg }}
+          DEV_NAME: ${{ inputs.developerName }}
+        run: |
+          if [ "$SOURCE_ORG" = "$TARGET_ORG" ]; then
+            echo "::error::Source and target org are the same ($SOURCE_ORG)."
+            exit 1
+          fi
+          if [ -z "$(echo "$DEV_NAME" | tr -d '[:space:]')" ]; then
+            echo "::error::CML Developer Name is empty."
+            exit 1
+          fi
+          echo "Migrating CML '$DEV_NAME' from $SOURCE_ORG to $TARGET_ORG"
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Salesforce CLI
+        run: |
+          npm install @salesforce/cli --global
+          sf --version
+
+      # Uses secrets DEVRC_AUTH_URL / DEVPRO_AUTH_URL
+      - name: Authenticate Source Org
+        env:
+          AUTH_URL: ${{ secrets[format('{0}_AUTH_URL', inputs.sourceOrg)] }}
+        run: |
+          if [ -z "$AUTH_URL" ]; then
+            echo "::error::Secret ${{ inputs.sourceOrg }}_AUTH_URL is not set."
+            exit 1
+          fi
+          AUTH_FILE=$(mktemp)
+          echo "$AUTH_URL" > "$AUTH_FILE"
+          sf org login sfdx-url --sfdx-url-file "$AUTH_FILE" --alias source
+          rm -f "$AUTH_FILE"
+
+      - name: Authenticate Target Org
+        env:
+          AUTH_URL: ${{ secrets[format('{0}_AUTH_URL', inputs.targetOrg)] }}
+        run: |
+          if [ -z "$AUTH_URL" ]; then
+            echo "::error::Secret ${{ inputs.targetOrg }}_AUTH_URL is not set."
+            exit 1
+          fi
+          AUTH_FILE=$(mktemp)
+          echo "$AUTH_URL" > "$AUTH_FILE"
+          sf org login sfdx-url --sfdx-url-file "$AUTH_FILE" --alias target
+          rm -f "$AUTH_FILE"
+
+      - name: Export CML from Source
+        env:
+          DEV_NAME: ${{ inputs.developerName }}
+        run: |
+          sf config set target-org source --global
+          python scripts/export_cml.py --developerName "$DEV_NAME"
+
+      - name: Import CML to Target
+        run: |
+          sf config set target-org target --global
+          python scripts/import_cml.py
+
+      - name: Log out of orgs
+        if: always()
+        run: sf org logout --all --no-prompt || true
