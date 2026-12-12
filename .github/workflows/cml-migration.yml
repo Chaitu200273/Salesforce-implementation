@@ -19,9 +19,14 @@ on:
           - DEVRC
           - DEVPRO
       developerName:
-        description: CML Developer Name
+        description: CML Developer Name(s), comma-separated for several
         type: string
         required: true
+      version:
+        description: Version number to export
+        type: string
+        required: true
+        default: '1'
 
 concurrency:
   group: cml-migration-${{ inputs.targetOrg }}
@@ -30,9 +35,13 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  PYTHONUNBUFFERED: '1'
+  PYTHONIOENCODING: utf-8
+
 jobs:
   migrate-cml:
-    name: ${{ inputs.developerName }} | ${{ inputs.sourceOrg }} -> ${{ inputs.targetOrg }}
+    name: ${{ inputs.developerName }} V${{ inputs.version }} | ${{ inputs.sourceOrg }} -> ${{ inputs.targetOrg }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: ${{ inputs.targetOrg }}
@@ -43,19 +52,28 @@ jobs:
           SOURCE_ORG: ${{ inputs.sourceOrg }}
           TARGET_ORG: ${{ inputs.targetOrg }}
           DEV_NAME: ${{ inputs.developerName }}
+          VERSION: ${{ inputs.version }}
         run: |
           if [ "$SOURCE_ORG" = "$TARGET_ORG" ]; then
             echo "::error::Source and target org are the same ($SOURCE_ORG)."
             exit 1
           fi
-          if [ -z "$(echo "$DEV_NAME" | tr -d '[:space:]')" ]; then
+          if [ -z "$(echo "$DEV_NAME" | tr -d '[:space:],')" ]; then
             echo "::error::CML Developer Name is empty."
             exit 1
           fi
-          echo "Migrating CML '$DEV_NAME' from $SOURCE_ORG to $TARGET_ORG"
+          if ! [[ "$VERSION" =~ ^[0-9]+$ ]]; then
+            echo "::error::Version must be a whole number (got '$VERSION')."
+            exit 1
+          fi
+          echo "Migrating CML '$DEV_NAME' V$VERSION from $SOURCE_ORG to $TARGET_ORG"
 
       - name: Checkout
         uses: actions/checkout@v4
+
+      # import_cml.py imports EVERY folder under data/, so start clean
+      - name: Clear old export data
+        run: rm -rf data
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -104,17 +122,43 @@ jobs:
           sf org login sfdx-url --sfdx-url-file "$AUTH_FILE" --alias target
           rm -f "$AUTH_FILE"
 
+      # The scripts print errors but don't always exit with a failure code,
+      # so each step saves its output and fails if it reports an error.
       - name: Export CML from Source
         env:
           DEV_NAME: ${{ inputs.developerName }}
+          VERSION: ${{ inputs.version }}
         run: |
+          set -o pipefail
           sf config set target-org source --global
-          python scripts/export_cml.py --developerName "$DEV_NAME"
+          python scripts/export_cml.py --developerNames "$DEV_NAME" --version "$VERSION" 2>&1 | tee export.log
+          if grep -qE '❌|Invalid blob URL' export.log; then
+            echo "::error::Export reported errors. See the log above."
+            exit 1
+          fi
+          if ! ls data/*/blobs/*.ffxblob >/dev/null 2>&1; then
+            echo "::error::No CML blob was exported. Check the developer name and version."
+            exit 1
+          fi
+
+      - name: Upload exported data
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cml-export-${{ github.run_id }}
+          path: data/
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Import CML to Target
         run: |
+          set -o pipefail
           sf config set target-org target --global
-          python scripts/import_cml.py
+          python scripts/import_cml.py 2>&1 | tee import.log
+          if grep -qE '❌|⛔|Blob upload failed|Blob file missing' import.log; then
+            echo "::error::Import reported errors. See the log above."
+            exit 1
+          fi
 
       - name: Log out of orgs
         if: always()
