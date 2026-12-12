@@ -6,7 +6,37 @@ import subprocess
 
 DATA_DIR = "data"
 
+def _looks_like_token(value):
+    return isinstance(value, str) and value.startswith("00D") and "!" in value
+
+
+def _find_token(obj):
+    """Find an access token anywhere in a CLI JSON result."""
+    if _looks_like_token(obj):
+        return obj
+    if isinstance(obj, dict):
+        for key in ("accessToken", "token", "value"):
+            if _looks_like_token(obj.get(key)):
+                return obj[key]
+        for v in obj.values():
+            found = _find_token(v)
+            if found:
+                return found
+    if isinstance(obj, list):
+        for v in obj:
+            found = _find_token(v)
+            if found:
+                return found
+    return None
+
+
 def get_default_org_auth():
+    """Return (access_token, instance_url) for the CLI's default org.
+
+    Newer Salesforce CLI versions hide the access token in 'sf org display',
+    so the token comes from 'sf org auth show-access-token' instead. Older
+    CLI versions without that command fall back to 'sf org display'.
+    """
     try:
         result = subprocess.run(
             ["sf", "org", "display", "--json"],
@@ -15,10 +45,31 @@ def get_default_org_auth():
             text=True
         )
         info = json.loads(result.stdout)["result"]
-        print(f"🔐 Using org: {info['username']} @ {info['instanceUrl']}")
-        return info["accessToken"], info["instanceUrl"]
+        instance_url = info["instanceUrl"]
+        username = info.get("username", "")
     except Exception as e:
-        raise Exception("❌ Failed to retrieve default org auth. Is org logged in?") from e
+        raise Exception("❌ Failed to get default org info. Is org logged in?") from e
+
+    token = None
+    try:
+        result = subprocess.run(
+            ["sf", "org", "auth", "show-access-token", "--json"],
+            check=True,
+            capture_output=True,
+            text=True
+        )
+        token = _find_token(json.loads(result.stdout).get("result"))
+    except Exception:
+        token = None
+
+    if not token:
+        token = info.get("accessToken") if _looks_like_token(info.get("accessToken")) else None
+
+    if not token:
+        raise Exception("❌ Could not get an access token for the default org.")
+
+    print(f"🔐 Using org: {username} @ {instance_url}")
+    return token, instance_url
 
 def get_latest_api_version(instance_url):
     resp = requests.get(f"{instance_url}/services/data/")
