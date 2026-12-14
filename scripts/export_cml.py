@@ -310,7 +310,8 @@ def export_single_cml(dev_name, version_num):
                         ParentProductId, ParentProduct.Name,
                         ChildProductId, ChildProduct.Name,
                         ChildProductClassificationId, ChildProductClassification.Name,
-                        ProductRelationshipTypeId, ProductRelationshipType.Name, Sequence
+                        ProductRelationshipTypeId, ProductRelationshipType.Name, Sequence,
+                        ProductComponentGroupId, ProductComponentGroup.Name
                  FROM ProductRelatedComponent
                  WHERE Id IN (%s)
               """ % ",".join(f"'{i}'" for i in component_ids) if component_ids else "SELECT Id, Name FROM ProductRelatedComponent WHERE Id = '000000000000000AAA'",
@@ -320,7 +321,8 @@ def export_single_cml(dev_name, version_num):
             "ParentProductId", "ParentProduct.Name",
             "ChildProductId", "ChildProduct.Name",
             "ChildProductClassificationId", "ChildProductClassification.Name",
-            "ProductRelationshipTypeId", "ProductRelationshipType.Name", "Sequence"
+            "ProductRelationshipTypeId", "ProductRelationshipType.Name", "Sequence",
+            "ProductComponentGroupId", "ProductComponentGroup.Name"
         ],
         access_token=access_token,
         instance_url=instance_url
