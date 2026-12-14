@@ -371,11 +371,17 @@ def main():
 
 
         # Product2
+        legacy_product = {}   # source Id -> (Name, ProductCode)
+        product_codes = set()
         for row in read_csv("Product2.csv", cml):
             legacy_id = row["Id"]
             name = row["Name"]
+            code = (row.get("ProductCode") or "").strip()
             product_names.add(name)
-            legacy_to_uk[legacy_id] = name  # UK for Product2 is just Name
+            if code:
+                product_codes.add(code)
+            legacy_product[legacy_id] = (name, code)
+            legacy_to_uk[legacy_id] = name if not code else f"{name} [{code}]"
 
         # ProductClassification
         for row in read_csv("ProductClassification.csv", cml):
@@ -431,43 +437,36 @@ def main():
 
         # Query target org for Product2
 
-        uk_to_targetId_prod = {}
+        target_products = []
 
         if product_names:
-            prod_filter = ",".join(f"'{n}'" for n in product_names)
-            prod_filter = ",".join(soql_str(n) for n in product_names)
-            q1 = f"SELECT Id, Name, IsActive FROM Product2 WHERE Name IN ({prod_filter})"
-            by_name = {}
-            for r in query_all(query_url, headers, q1):
-                by_name.setdefault(r["Name"], []).append(r)
-            for name, recs in by_name.items():
-                if len(recs) == 1:
-                    uk_to_targetId_prod[name] = recs[0]["Id"]
-                    continue
-                active = [r for r in recs if r.get("IsActive")]
-                if len(active) == 1:
-                    uk_to_targetId_prod[name] = active[0]["Id"]
-                    print(f"ℹ️ {len(recs)} products named '{name}' in target; using the only active one.")
-                else:
-                    print(f"⚠️ {len(recs)} products named '{name}' in target ({len(active)} active); can't tell which one.")
-        
+            where = f"Name IN ({','.join(soql_str(n) for n in product_names)})"
+            if product_codes:
+                where += f" OR ProductCode IN ({','.join(soql_str(c) for c in product_codes)})"
+            q1 = f"SELECT Id, Name, ProductCode, IsActive FROM Product2 WHERE {where}"
+            target_products = query_all(query_url, headers, q1)
+
         # Query target org for existing ProductComponentGroup by Code
+        target_parent_of = {}   # target group/component Id -> product Ids it belongs to
         uk_to_targetId_pcg = {}
         if pcg_codes:
             code_filter = ",".join(f"'{c}'" for c in pcg_codes)
-            q_pcg = f"SELECT Id, Code FROM ProductComponentGroup WHERE Code IN ({code_filter})"
-            resp_pcg = requests.get(query_url, headers=headers, params={"q": q_pcg})
-            for r in resp_pcg.json().get("records", []):
+            q_pcg = f"SELECT Id, Code, ParentProductId FROM ProductComponentGroup WHERE Code IN ({code_filter})"
+            for r in query_all(query_url, headers, q_pcg):
                 uk_to_targetId_pcg[r["Code"]] = r["Id"]
+                if r.get("ParentProductId"):
+                    target_parent_of[r["Id"]] = {r["ParentProductId"]}
 
         # Target groups by Parent Product name + Group name (used when Code is
         # blank or not found). Only used when exactly one group matches.
         pcg_name_to_target_ids = {}
         if pcg_parent_names:
             parent_filter = ",".join(soql_str(n) for n in pcg_parent_names)
-            q_pcg_name = ("SELECT Id, Name, ParentProduct.Name FROM ProductComponentGroup "
+            q_pcg_name = ("SELECT Id, Name, ParentProductId, ParentProduct.Name FROM ProductComponentGroup "
                           f"WHERE ParentProduct.Name IN ({parent_filter})")
             for r in query_all(query_url, headers, q_pcg_name):
+                if r.get("ParentProductId"):
+                    target_parent_of[r["Id"]] = {r["ParentProductId"]}
                 if not r.get("ParentProduct"):
                     continue
                 key = f"{r['ParentProduct']['Name'].strip()}|{(r.get('Name') or '').strip()}"
@@ -493,7 +492,7 @@ def main():
                 ChildProduct.Name,
                 ChildProductClassification.Name,
                 ProductRelationshipType.Name, Sequence,
-                ProductComponentGroup.Name
+                ProductComponentGroup.Name, ParentProductId, ChildProductId
             FROM ProductRelatedComponent
             WHERE ParentProduct.Name IN ({prc_filter})
             """
@@ -510,6 +509,7 @@ def main():
                 }
                 for level, key in prc_match_keys(t):
                     prc_index.setdefault((level, key), []).append(r["Id"])
+                target_parent_of[r["Id"]] = {x for x in (r.get("ParentProductId"), r.get("ChildProductId")) if x}
 
         print("🔁 Maps ready. Resolving ReferenceObjectIds...")
 
@@ -548,25 +548,19 @@ def main():
         new_count = 0
         unresolved = []
 
-        for row in esc_list:
-            row.pop("Id", None)
-            row.pop("ExpressionSet.ApiName", None)
-            row.pop("Name", None)
-            row["ExpressionSetId"] = ess_id
-
-            ref_id = row.get("ReferenceObjectId", "")
-            resolved_id = None
+        def resolve_ref(ref_id, quiet=False):
+            """Return (target Id or None, label for messages)."""
             uk = legacy_to_uk.get(ref_id)
-
+            resolved_id = None
             if ref_id.startswith("01t"):
-                resolved_id = uk_to_targetId_prod.get(uk)
+                resolved_id = product_resolution.get(ref_id)
             elif ref_id.startswith("11B") and uk_to_targetId_class:
                 resolved_id = uk_to_targetId_class.get(uk)
             elif ref_id.startswith("0dS"):
                 parts = legacy_prc_parts.get(ref_id)
                 if parts:
                     resolved_id, note = resolve_prc(parts, prc_index)
-                    if note:
+                    if note and not quiet:
                         print(f"{note}: {uk}")
             elif ref_id.startswith("0y7"):
                 pcg_code = uk.replace("PCG::", "") if uk else None
@@ -576,9 +570,68 @@ def main():
                     candidates = pcg_name_to_target_ids.get(name_key, []) if name_key else []
                     if len(candidates) == 1:
                         resolved_id = candidates[0]
-                    elif len(candidates) > 1:
+                    elif len(candidates) > 1 and not quiet:
                         print(f"⚠️ {len(candidates)} groups named '{name_key}' in target; can't tell which one.")
                     uk = uk or (f"group '{name_key}'" if name_key else None)
+            return resolved_id, uk
+
+        # Pass 1: products that the CML's matched groups/components belong to
+        product_resolution = {}
+        structural_ids = set()
+        for row in esc_list:
+            ref = row.get("ReferenceObjectId", "")
+            if ref.startswith(("0y7", "0dS")):
+                rid, _ = resolve_ref(ref, quiet=True)
+                if rid:
+                    structural_ids |= target_parent_of.get(rid, set())
+
+        # Pass 2: pick the target product for each source product
+        by_name, by_code = {}, {}
+        for p in target_products:
+            by_name.setdefault(p["Name"], []).append(p)
+            if p.get("ProductCode"):
+                by_code.setdefault(p["ProductCode"], []).append(p)
+
+        def describe(cands):
+            return "; ".join(f"{c['Id']} code={c.get('ProductCode') or '-'} "
+                             f"{'active' if c.get('IsActive') else 'inactive'}" for c in cands)
+
+        for legacy_id, (name, code) in legacy_product.items():
+            chosen, how = None, None
+            if code and len(by_code.get(code, [])) == 1:
+                chosen, how = by_code[code][0], "Product Code"
+            else:
+                cands = by_name.get(name, [])
+                if code:
+                    same_code = [c for c in cands if c.get("ProductCode") == code]
+                    if len(same_code) == 1:
+                        chosen, how = same_code[0], "name + Product Code"
+                if not chosen and len(cands) == 1:
+                    chosen = cands[0]
+                if not chosen and cands:
+                    in_bundle = [c for c in cands if c["Id"] in structural_ids]
+                    active = [c for c in cands if c.get("IsActive")]
+                    if len(in_bundle) == 1:
+                        chosen, how = in_bundle[0], "bundle structure"
+                    elif len(active) == 1:
+                        chosen, how = active[0], "only active one"
+                    else:
+                        print(f"⚠️ {len(cands)} products named '{name}' in target and none stands out: {describe(cands)}")
+            if chosen:
+                product_resolution[legacy_id] = chosen["Id"]
+                if how and len(by_name.get(name, [])) > 1:
+                    print(f"ℹ️ '{name}': {len(by_name[name])} products with this name in target; "
+                          f"using {chosen['Id']} (matched by {how}).")
+
+        # Pass 3: create the records
+        for row in esc_list:
+            row.pop("Id", None)
+            row.pop("ExpressionSet.ApiName", None)
+            row.pop("Name", None)
+            row["ExpressionSetId"] = ess_id
+
+            ref_id = row.get("ReferenceObjectId", "")
+            resolved_id, uk = resolve_ref(ref_id)
 
             if resolved_id:
                 row["ReferenceObjectId"] = resolved_id
@@ -587,7 +640,8 @@ def main():
                 else:
                     new_count += 1
             else:
-                print(f"⚠️ Could not resolve ReferenceObjectId: {ref_id} → {uk} (not found in target org)")
+                print(f"⚠️ Could not resolve ReferenceObjectId: {ref_id} → {uk} "
+                      f"(not found in target org, or several match: see warnings above)")
                 unresolved.append(f"{ref_id} → {uk}")
                 import_failed = True
 
