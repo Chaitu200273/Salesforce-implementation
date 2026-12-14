@@ -285,9 +285,10 @@ def export_single_cml(dev_name, version_num):
 
     # Product2
     export_to_csv(
-        query=build_id_query("Product2", product_ids),
+        query=("SELECT Id, Name, ProductCode FROM Product2 WHERE Id IN (%s)" % ",".join(f"'{i}'" for i in product_ids))
+              if product_ids else "SELECT Id, Name, ProductCode FROM Product2 WHERE Id = '000000000000000AAA'",
         filename=os.path.join(folder, "Product2.csv"),
-        fields=["Id", "Name"],
+        fields=["Id", "Name", "ProductCode"],
         access_token=access_token,
         instance_url=instance_url
     )
