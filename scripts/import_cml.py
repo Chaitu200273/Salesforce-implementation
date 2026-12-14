@@ -107,6 +107,37 @@ def query_all(query_url, headers, soql):
     return records
 
 
+# === ProductRelatedComponent matching ===
+# Keys from strictest to loosest. A key is used only if exactly ONE target
+# component matches it, so two components never map to the same record.
+PRC_LEVELS = [
+    ("exact", ("parent", "group", "child", "cls", "rel", "seq")),
+    ("no sequence", ("parent", "group", "child", "cls", "rel")),
+    ("no group", ("parent", "child", "cls", "rel", "seq")),
+    ("no group, no sequence", ("parent", "child", "cls", "rel")),
+]
+
+
+def prc_match_keys(parts):
+    for level, fields in PRC_LEVELS:
+        yield level, "|".join(parts.get(f, "") for f in fields)
+
+
+def resolve_prc(parts, prc_index):
+    """Return (target_id or None, note or None)."""
+    ambiguous = None
+    for level, key in prc_match_keys(parts):
+        ids = prc_index.get((level, key), [])
+        if len(ids) == 1:
+            note = None if level == "exact" else f"ℹ️ Matched related component ignoring {level.replace('no ', '')}"
+            return ids[0], note
+        if len(ids) > 1 and ambiguous is None:
+            ambiguous = (level, len(ids))
+    if ambiguous:
+        return None, f"⚠️ {ambiguous[1]} related components in target fit ({ambiguous[0]} match); can't tell which one"
+    return None, None
+
+
 # === CSV Loader ===
 def read_csv(filename, cml_folder=None):
     base = DATA_DIR if not cml_folder else os.path.join(DATA_DIR, cml_folder)
@@ -374,17 +405,24 @@ def main():
                       f"matching it by parent product + group name.")
 
         # ProductRelatedComponent
+        # Matched by parent bundle + component group + child + relationship type + sequence.
+        legacy_prc_parts = {}
         for row in read_csv("ProductRelatedComponent.csv", cml):
             legacy_id = row["Id"]
-            uk = (
-                row["ParentProduct.Name"] + "|" +
-                (row.get("ChildProduct.Name") or "") + "|" +
-                (row.get("ChildProductClassification.Name") or "") + "|" +
-                (row.get("ProductRelationshipType.Name") or "") + "|" +
-                (row.get("Sequence") or "")
-            )
-            prc_parent_names.add(row["ParentProduct.Name"])
-            legacy_to_uk[legacy_id] = uk
+            parts = {
+                "parent": (row.get("ParentProduct.Name") or "").strip(),
+                "group": (row.get("ProductComponentGroup.Name") or "").strip(),
+                "child": (row.get("ChildProduct.Name") or "").strip(),
+                "cls": (row.get("ChildProductClassification.Name") or "").strip(),
+                "rel": (row.get("ProductRelationshipType.Name") or "").strip(),
+                "seq": (row.get("Sequence") or "").strip(),
+            }
+            if parts["seq"].endswith(".0"):
+                parts["seq"] = parts["seq"][:-2]
+            legacy_prc_parts[legacy_id] = parts
+            prc_parent_names.add(parts["parent"])
+            legacy_to_uk[legacy_id] = (f"{parts['parent']} > {parts['group'] or '?'} > "
+                                       f"{parts['child'] or parts['cls']} ({parts['rel']}, seq {parts['seq'] or '-'})")
 
         print("📡 Querying target org for new IDs...")
 
@@ -397,17 +435,21 @@ def main():
 
         if product_names:
             prod_filter = ",".join(f"'{n}'" for n in product_names)
-            q1 = f"SELECT Id, Name FROM Product2 WHERE Name IN ({prod_filter})"
-            resp1 = requests.get(query_url, headers=headers, params={"q": q1})
-
-            data = resp1.json()
-            if isinstance(data, dict):
-                uk_to_targetId_prod = {
-                    r["Name"]: r["Id"]
-                    for r in data.get("records", [])
-                }
-            else:
-                print(f"❌ Product2 query failed: {data}")
+            prod_filter = ",".join(soql_str(n) for n in product_names)
+            q1 = f"SELECT Id, Name, IsActive FROM Product2 WHERE Name IN ({prod_filter})"
+            by_name = {}
+            for r in query_all(query_url, headers, q1):
+                by_name.setdefault(r["Name"], []).append(r)
+            for name, recs in by_name.items():
+                if len(recs) == 1:
+                    uk_to_targetId_prod[name] = recs[0]["Id"]
+                    continue
+                active = [r for r in recs if r.get("IsActive")]
+                if len(active) == 1:
+                    uk_to_targetId_prod[name] = active[0]["Id"]
+                    print(f"ℹ️ {len(recs)} products named '{name}' in target; using the only active one.")
+                else:
+                    print(f"⚠️ {len(recs)} products named '{name}' in target ({len(active)} active); can't tell which one.")
         
         # Query target org for existing ProductComponentGroup by Code
         uk_to_targetId_pcg = {}
@@ -441,8 +483,7 @@ def main():
             uk_to_targetId_class = {r["Name"]: r["Id"] for r in resp2.json().get("records", [])}
 
         # Query target org for ProductRelatedComponent
-        uk_to_targetId_prc = {}
-        prc_no_seq_to_target_ids = {}
+        prc_index = {}   # (match level, key) -> [target Ids]
 
         if prc_parent_names:
             prc_filter = ",".join(soql_str(n) for n in prc_parent_names)
@@ -451,23 +492,24 @@ def main():
                 ParentProduct.Name,
                 ChildProduct.Name,
                 ChildProductClassification.Name,
-                ProductRelationshipType.Name, Sequence
+                ProductRelationshipType.Name, Sequence,
+                ProductComponentGroup.Name
             FROM ProductRelatedComponent
             WHERE ParentProduct.Name IN ({prc_filter})
             """
-            prc_no_seq_to_target_ids = {}
             for r in query_all(query_url, headers, q3):
                 if not r.get("ParentProduct"):
                     continue
-                base_key = (
-                    r["ParentProduct"]["Name"] + "|" +
-                    (r["ChildProduct"]["Name"] if r.get("ChildProduct") else "") + "|" +
-                    (r["ChildProductClassification"]["Name"] if r.get("ChildProductClassification") else "") + "|" +
-                    (r["ProductRelationshipType"]["Name"] if r.get("ProductRelationshipType") else "")
-                )
-                seq = str(r["Sequence"]) if r.get("Sequence") is not None else ""
-                uk_to_targetId_prc[base_key + "|" + seq] = r["Id"]
-                prc_no_seq_to_target_ids.setdefault(base_key, []).append(r["Id"])
+                t = {
+                    "parent": (r["ParentProduct"]["Name"] or "").strip(),
+                    "group": ((r.get("ProductComponentGroup") or {}).get("Name") or "").strip(),
+                    "child": ((r.get("ChildProduct") or {}).get("Name") or "").strip(),
+                    "cls": ((r.get("ChildProductClassification") or {}).get("Name") or "").strip(),
+                    "rel": ((r.get("ProductRelationshipType") or {}).get("Name") or "").strip(),
+                    "seq": str(r["Sequence"]) if r.get("Sequence") is not None else "",
+                }
+                for level, key in prc_match_keys(t):
+                    prc_index.setdefault((level, key), []).append(r["Id"])
 
         print("🔁 Maps ready. Resolving ReferenceObjectIds...")
 
@@ -475,13 +517,36 @@ def main():
         # === Insert ExpressionSetConstraintObj
         print("📥 Importing ExpressionSetConstraintObj records...")
 
-        # Step 1: Query all current ESC objects for the ExpressionSet
+        # Step 1: Delete ALL existing constraint records of this ExpressionSet first,
+        # so a re-run never leaves old and new records side by side.
         esc_query = f"SELECT Id FROM ExpressionSetConstraintObj WHERE ExpressionSetId = '{ess_id}'"
-        resp = requests.get(query_url, headers=headers, params={"q": esc_query})
-        existing_esc_ids = [r["Id"] for r in resp.json().get("records", [])]
+        existing_esc_ids = [r["Id"] for r in query_all(query_url, headers, esc_query)]
+        print(f"🗑️ Deleting {len(existing_esc_ids)} existing ExpressionSetConstraintObj records...")
+        delete_failed = 0
+        for i in range(0, len(existing_esc_ids), 200):
+            batch = existing_esc_ids[i:i + 200]
+            del_url = f"{instance_url}/services/data/v{api_version}/composite/sobjects"
+            del_resp = requests.delete(del_url, headers=headers,
+                                       params={"ids": ",".join(batch), "allOrNone": "false"})
+            if del_resp.status_code != 200:
+                print(f"❌ Delete request failed: {del_resp.status_code} - {del_resp.text}")
+                delete_failed += len(batch)
+                continue
+            for res in del_resp.json():
+                if not res.get("success"):
+                    delete_failed += 1
+                    errs = res.get("errors") or [{}]
+                    print(f"❌ Failed to delete {res.get('id')}: {errs[0].get('message')}")
+        if delete_failed:
+            print(f"❌ {delete_failed} existing records could not be deleted. "
+                  f"Skipping {cml} so no duplicates are created.")
+            continue
+        print(f"✅ Deleted {len(existing_esc_ids)} existing records.")
 
+        # Step 2: Create the constraint records from the source org
         import_failed = False
         new_count = 0
+        unresolved = []
 
         for row in esc_list:
             row.pop("Id", None)
@@ -498,13 +563,11 @@ def main():
             elif ref_id.startswith("11B") and uk_to_targetId_class:
                 resolved_id = uk_to_targetId_class.get(uk)
             elif ref_id.startswith("0dS"):
-                resolved_id = uk_to_targetId_prc.get(uk)
-                if not resolved_id and uk:
-                    # Sequence often differs between orgs: match without it if only one fits
-                    candidates = prc_no_seq_to_target_ids.get(uk.rsplit("|", 1)[0], [])
-                    if len(candidates) == 1:
-                        resolved_id = candidates[0]
-                        print(f"ℹ️ Matched related component '{uk}' ignoring Sequence.")
+                parts = legacy_prc_parts.get(ref_id)
+                if parts:
+                    resolved_id, note = resolve_prc(parts, prc_index)
+                    if note:
+                        print(f"{note}: {uk}")
             elif ref_id.startswith("0y7"):
                 pcg_code = uk.replace("PCG::", "") if uk else None
                 resolved_id = uk_to_targetId_pcg.get(pcg_code) if pcg_code else None
@@ -525,23 +588,15 @@ def main():
                     new_count += 1
             else:
                 print(f"⚠️ Could not resolve ReferenceObjectId: {ref_id} → {uk} (not found in target org)")
+                unresolved.append(f"{ref_id} → {uk}")
                 import_failed = True
 
-        print(f"📊 {new_count} new ExpressionSetConstraintObj records created.")
-
-        # Step 2: Decide whether to delete the old records
-        if not import_failed:
-            print(f"🗑️ Deleting {len(existing_esc_ids)} old ExpressionSetConstraintObj records...")
-            for eid in existing_esc_ids:
-                del_url = f"{instance_url}/services/data/v{api_version}/sobjects/ExpressionSetConstraintObj/{eid}"
-                del_resp = requests.delete(del_url, headers=headers)
-                if del_resp.status_code not in [200, 204]:
-                    print(f"⚠️ Failed to delete {eid}: {del_resp.status_code} - {del_resp.text}")
-            print("✅ Old records deleted.")
-        else:
-            print("⛔ Import encountered errors. Skipping deletion of existing ExpressionSetConstraintObj records.")
-            print("⚠️ Warning: Target org now contains a mix of old and new constraints. Manual cleanup may be needed.")
-            
+        print(f"📊 {new_count} of {len(esc_list)} ExpressionSetConstraintObj records created.")
+        if import_failed:
+            print(f"⛔ {len(esc_list) - new_count} constraint records could not be created for {cml}:")
+            for item in unresolved:
+                print(f"   - {item}")
+            print("   Fix these in the target org (or source) and run the migration again.")
 
         # === Upload Blob
         # Export saves the blob as ESDV_<definition DeveloperName>_V<version>.ffxblob,
