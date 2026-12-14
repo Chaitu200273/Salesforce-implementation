@@ -10,6 +10,9 @@ on:
         options:
           - DEVRC
           - DEVPRO
+          - JTLDev
+          - JTLQA
+          - JTLUAT
       targetOrg:
         description: Target Org
         type: choice
@@ -18,6 +21,9 @@ on:
         options:
           - DEVRC
           - DEVPRO
+          - JTLDev
+          - JTLQA
+          - JTLUAT
       developerName:
         description: CML Developer Name(s), comma-separated for several
         type: string
@@ -95,32 +101,46 @@ jobs:
           npm install @salesforce/cli --global
           sf --version
 
-      # Uses secrets DEVRC_AUTH_URL / DEVPRO_AUTH_URL
-      - name: Authenticate Source Org
+      # Each org's SFDX auth URL comes from a repository secret:
+      #   DEVRC  -> DEVRC_AUTH_URL     JTLDev -> JTLDEV_AUTH_URL
+      #   DEVPRO -> DEVPRO_AUTH_URL    JTLQA  -> JTLQA_AUTH_URL
+      #                                JTLUAT -> JTLUAT_AUTH_URL
+      - name: Authenticate Source and Target Orgs
         env:
-          AUTH_URL: ${{ secrets[format('{0}_AUTH_URL', inputs.sourceOrg)] }}
+          SOURCE_ORG: ${{ inputs.sourceOrg }}
+          TARGET_ORG: ${{ inputs.targetOrg }}
+          DEVRC_AUTH_URL: ${{ secrets.DEVRC_AUTH_URL }}
+          DEVPRO_AUTH_URL: ${{ secrets.DEVPRO_AUTH_URL }}
+          JTLDEV_AUTH_URL: ${{ secrets.JTLDEV_AUTH_URL }}
+          JTLQA_AUTH_URL: ${{ secrets.JTLQA_AUTH_URL }}
+          JTLUAT_AUTH_URL: ${{ secrets.JTLUAT_AUTH_URL }}
         run: |
-          if [ -z "$AUTH_URL" ]; then
-            echo "::error::Secret ${{ inputs.sourceOrg }}_AUTH_URL is not set."
-            exit 1
-          fi
-          AUTH_FILE=$(mktemp)
-          echo "$AUTH_URL" > "$AUTH_FILE"
-          sf org login sfdx-url --sfdx-url-file "$AUTH_FILE" --alias source
-          rm -f "$AUTH_FILE"
+          login_org() {
+            local ORG="$1" ALIAS="$2" SECRET_NAME AUTH_URL AUTH_FILE
+            case "$ORG" in
+              DEVRC)  SECRET_NAME=DEVRC_AUTH_URL ;;
+              DEVPRO) SECRET_NAME=DEVPRO_AUTH_URL ;;
+              JTLDev) SECRET_NAME=JTLDEV_AUTH_URL ;;
+              JTLQA)  SECRET_NAME=JTLQA_AUTH_URL ;;
+              JTLUAT) SECRET_NAME=JTLUAT_AUTH_URL ;;
+              *) echo "::error::No auth secret mapped for org '$ORG'."; return 1 ;;
+            esac
+            AUTH_URL="${!SECRET_NAME}"
+            if [ -z "$AUTH_URL" ]; then
+              echo "::error::Secret $SECRET_NAME is not set (needed for $ORG)."
+              return 1
+            fi
+            echo "Logging in to $ORG as '$ALIAS'"
+            AUTH_FILE=$(mktemp)
+            echo "$AUTH_URL" > "$AUTH_FILE"
+            sf org login sfdx-url --sfdx-url-file "$AUTH_FILE" --alias "$ALIAS"
+            local RC=$?
+            rm -f "$AUTH_FILE"
+            return $RC
+          }
 
-      - name: Authenticate Target Org
-        env:
-          AUTH_URL: ${{ secrets[format('{0}_AUTH_URL', inputs.targetOrg)] }}
-        run: |
-          if [ -z "$AUTH_URL" ]; then
-            echo "::error::Secret ${{ inputs.targetOrg }}_AUTH_URL is not set."
-            exit 1
-          fi
-          AUTH_FILE=$(mktemp)
-          echo "$AUTH_URL" > "$AUTH_FILE"
-          sf org login sfdx-url --sfdx-url-file "$AUTH_FILE" --alias target
-          rm -f "$AUTH_FILE"
+          login_org "$SOURCE_ORG" source
+          login_org "$TARGET_ORG" target
 
       # The scripts print errors but don't always exit with a failure code,
       # so each step saves its output and fails if it reports an error.
