@@ -143,26 +143,40 @@ def download_constraint_model_blobs(folder, api_name_versioned, dev_name, versio
     blob_dir = os.path.join(folder, "blobs")
     os.makedirs(blob_dir, exist_ok=True)
 
+    # The CSV already holds only this definition's requested version, so use its
+    # row whatever the version's DeveloperName is. Some orgs don't name versions
+    # "<DeveloperName>_V<n>", and those rows used to be skipped without a message.
     input_csv = os.path.join(folder, "ExpressionSetDefinitionVersion.csv")
     with open(input_csv, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        for row in reader:
-            if row.get("DeveloperName") != api_name_versioned:
-                continue
-            blob_url = row.get("ConstraintModel", "")
-            if not blob_url or not blob_url.startswith("/services"):
-                print(f"⚠️ Invalid blob URL: {blob_url}")
-                continue
-            full_url = instance_url + blob_url
-            print(f"🌐 Fetching blob from: {full_url}")
-            resp = requests.get(full_url, headers=headers)
-            if resp.status_code == 200:
-                file_path = os.path.join(blob_dir, f"ESDV_{dev_name}_V{version_num}.ffxblob")
-                with open(file_path, "wb") as out_file:
-                    out_file.write(resp.content)
-                print(f"✅ Saved blob: {file_path}")
-            else:
-                print(f"❌ Failed to fetch blob: {resp.status_code} - {resp.text}")
+        rows = list(csv.DictReader(f))
+
+    if not rows:
+        print(f"❌ No ExpressionSetDefinitionVersion found for {dev_name} V{version_num}. Check the name and version.")
+        return
+
+    saved = False
+    for row in rows:
+        version_dev_name = row.get("DeveloperName", "")
+        if version_dev_name != api_name_versioned:
+            print(f"ℹ️ Version DeveloperName is '{version_dev_name}' (expected '{api_name_versioned}'). Using it anyway.")
+        blob_url = row.get("ConstraintModel", "")
+        if not blob_url or not blob_url.startswith("/services"):
+            print(f"⚠️ Invalid blob URL: {blob_url!r} on version '{version_dev_name}'. Is any CML saved on this version?")
+            continue
+        full_url = instance_url + blob_url
+        print(f"🌐 Fetching blob from: {full_url}")
+        resp = requests.get(full_url, headers=headers)
+        if resp.status_code == 200:
+            file_path = os.path.join(blob_dir, f"ESDV_{dev_name}_V{version_num}.ffxblob")
+            with open(file_path, "wb") as out_file:
+                out_file.write(resp.content)
+            print(f"✅ Saved blob: {file_path} ({len(resp.content)} bytes)")
+            saved = True
+        else:
+            print(f"❌ Failed to fetch blob: {resp.status_code} - {resp.text}")
+
+    if not saved:
+        print(f"❌ No CML blob downloaded for {dev_name} V{version_num}.")
 
 
 # === Filtering Helper ===
