@@ -1,4 +1,5 @@
 import os
+import glob
 import csv
 import json
 import requests
@@ -250,13 +251,29 @@ def main():
             "Authorization": f"Bearer {access_token}",
             "Content-Type": "application/json"
         }
+        version = str(esdv.get("VersionNumber", "")).strip()
+        if version.endswith(".0"):
+            version = version[:-2]
+
+        # Find the target version by the source version's DeveloperName first.
+        # If the target names its versions differently, fall back to
+        # definition DeveloperName (the folder name) + VersionNumber.
         q = f"SELECT Id FROM ExpressionSetDefinitionVersion WHERE DeveloperName = '{devname}'"
         resp = requests.get(query_url, headers=headers, params={"q": q})
+        records = resp.json().get("records", []) if resp.status_code == 200 else []
 
-        if resp.status_code != 200 or not resp.json().get("records"):
-            print(f"❌ Could not find ExpressionSetDefinitionVersion for {devname}")
+        if not records and version:
+            q = (f"SELECT Id, DeveloperName FROM ExpressionSetDefinitionVersion "
+                 f"WHERE ExpressionSetDefinition.DeveloperName = '{cml}' AND VersionNumber = {version}")
+            resp = requests.get(query_url, headers=headers, params={"q": q})
+            records = resp.json().get("records", []) if resp.status_code == 200 else []
+            if records:
+                print(f"ℹ️ Target version for {cml} V{version} is '{records[0].get('DeveloperName')}'.")
+
+        if not records:
+            print(f"❌ Could not find ExpressionSetDefinitionVersion for {devname} (or {cml} V{version}) in the target org")
             continue
-        esdv_id = resp.json()["records"][0]["Id"]
+        esdv_id = records[0]["Id"]
 
         # === Insert ExpressionSetDefinitionContextDefinition
         apiname = ess["ApiName"]
@@ -474,8 +491,13 @@ def main():
             
 
         # === Upload Blob
-        version = esdv.get("VersionNumber")
-        blob_file = os.path.join(BLOB_DIR, f"ESDV_{devname.replace('_V' + version, '')}_V{version}.ffxblob")
+        # Export saves the blob as ESDV_<definition DeveloperName>_V<version>.ffxblob,
+        # and the folder is named after the definition DeveloperName.
+        blob_file = os.path.join(BLOB_DIR, f"ESDV_{cml}_V{version}.ffxblob")
+        if not os.path.exists(blob_file):
+            found = sorted(glob.glob(os.path.join(BLOB_DIR, "*.ffxblob")))
+            if len(found) == 1:
+                blob_file = found[0]
         if os.path.exists(blob_file):
             upload_blob_via_patch(esdv_id, blob_file, access_token, instance_url, api_version)
         else:
