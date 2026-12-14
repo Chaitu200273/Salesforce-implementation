@@ -87,6 +87,26 @@ def get_cml_folders():
     ]
 
 
+def soql_str(value):
+    """Quote a value for a SOQL IN list."""
+    return "'" + str(value).replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+
+def query_all(query_url, headers, soql):
+    """Run a SOQL query and follow nextRecordsUrl so no records are missed."""
+    resp = requests.get(query_url, headers=headers, params={"q": soql})
+    data = resp.json()
+    if not isinstance(data, dict):
+        print(f"❌ Query failed: {data}")
+        return []
+    records = data.get("records", [])
+    base = query_url.split("/services/")[0]
+    while data.get("nextRecordsUrl"):
+        data = requests.get(base + data["nextRecordsUrl"], headers=headers).json()
+        records.extend(data.get("records", []))
+    return records
+
+
 # === CSV Loader ===
 def read_csv(filename, cml_folder=None):
     base = DATA_DIR if not cml_folder else os.path.join(DATA_DIR, cml_folder)
@@ -333,15 +353,25 @@ def main():
             classification_names.add(name)
             legacy_to_uk[legacy_id] = name  # UK for Classification is just Name
             
+        # A Product Component Group is matched by Code. Groups without a Code
+        # are matched by Parent Product name + Group name instead.
+        legacy_to_pcg_name = {}
+        pcg_parent_names = set()
         pcg_rows = read_csv("ProductComponentGroup.csv", cml)
         for row in pcg_rows:
             legacy_id = row["Id"]
-            code = row.get("Code", "").strip()  # Code is the unique key
-            if not code:
-                print(f" ProductComponentGroup {legacy_id} missing Code")
-                continue
-            pcg_codes.add(code)
-            legacy_to_uk[legacy_id] = f"PCG::{code}"  # map legacy ID → UK        
+            code = (row.get("Code") or "").strip()
+            parent = (row.get("ParentProduct.Name") or "").strip()
+            group_name = (row.get("Name") or "").strip()
+            if parent and group_name:
+                legacy_to_pcg_name[legacy_id] = f"{parent}|{group_name}"
+                pcg_parent_names.add(parent)
+            if code:
+                pcg_codes.add(code)
+                legacy_to_uk[legacy_id] = f"PCG::{code}"
+            else:
+                print(f"ℹ️ ProductComponentGroup {legacy_id} ('{group_name}' in '{parent}') has no Code; "
+                      f"matching it by parent product + group name.")
 
         # ProductRelatedComponent
         for row in read_csv("ProductRelatedComponent.csv", cml):
@@ -388,6 +418,19 @@ def main():
             for r in resp_pcg.json().get("records", []):
                 uk_to_targetId_pcg[r["Code"]] = r["Id"]
 
+        # Target groups by Parent Product name + Group name (used when Code is
+        # blank or not found). Only used when exactly one group matches.
+        pcg_name_to_target_ids = {}
+        if pcg_parent_names:
+            parent_filter = ",".join(soql_str(n) for n in pcg_parent_names)
+            q_pcg_name = ("SELECT Id, Name, ParentProduct.Name FROM ProductComponentGroup "
+                          f"WHERE ParentProduct.Name IN ({parent_filter})")
+            for r in query_all(query_url, headers, q_pcg_name):
+                if not r.get("ParentProduct"):
+                    continue
+                key = f"{r['ParentProduct']['Name'].strip()}|{(r.get('Name') or '').strip()}"
+                pcg_name_to_target_ids.setdefault(key, []).append(r["Id"])
+
 
         # Query target org for ProductClassification
         uk_to_targetId_class = {}
@@ -398,11 +441,11 @@ def main():
             uk_to_targetId_class = {r["Name"]: r["Id"] for r in resp2.json().get("records", [])}
 
         # Query target org for ProductRelatedComponent
-        prc_filter = ",".join(f"'{n}'" for n in prc_parent_names)
         uk_to_targetId_prc = {}
+        prc_no_seq_to_target_ids = {}
 
         if prc_parent_names:
-            prc_filter = ",".join(f"'{n}'" for n in prc_parent_names)
+            prc_filter = ",".join(soql_str(n) for n in prc_parent_names)
             q3 = f"""
             SELECT Id,
                 ParentProduct.Name,
@@ -412,23 +455,19 @@ def main():
             FROM ProductRelatedComponent
             WHERE ParentProduct.Name IN ({prc_filter})
             """
-            resp3 = requests.get(query_url, headers=headers, params={"q": q3})
-
-            data = resp3.json()
-            if isinstance(data, dict):
-                uk_to_targetId_prc = {
-                    (
-                        r["ParentProduct"]["Name"] + "|" +
-                        (r["ChildProduct"]["Name"] if r.get("ChildProduct") else "") + "|" +
-                        (r["ChildProductClassification"]["Name"] if r.get("ChildProductClassification") else "") + "|" +
-                        (r["ProductRelationshipType"]["Name"] if r.get("ProductRelationshipType") else "") + "|" +
-                        (str(r["Sequence"]) if r.get("Sequence") is not None else "")
-                    ): r["Id"]
-                    for r in data.get("records", [])
-                    if r.get("ParentProduct")
-                }
-            else:
-                print(f"❌ ProductRelatedComponent query failed: {data}")
+            prc_no_seq_to_target_ids = {}
+            for r in query_all(query_url, headers, q3):
+                if not r.get("ParentProduct"):
+                    continue
+                base_key = (
+                    r["ParentProduct"]["Name"] + "|" +
+                    (r["ChildProduct"]["Name"] if r.get("ChildProduct") else "") + "|" +
+                    (r["ChildProductClassification"]["Name"] if r.get("ChildProductClassification") else "") + "|" +
+                    (r["ProductRelationshipType"]["Name"] if r.get("ProductRelationshipType") else "")
+                )
+                seq = str(r["Sequence"]) if r.get("Sequence") is not None else ""
+                uk_to_targetId_prc[base_key + "|" + seq] = r["Id"]
+                prc_no_seq_to_target_ids.setdefault(base_key, []).append(r["Id"])
 
         print("🔁 Maps ready. Resolving ReferenceObjectIds...")
 
@@ -460,9 +499,23 @@ def main():
                 resolved_id = uk_to_targetId_class.get(uk)
             elif ref_id.startswith("0dS"):
                 resolved_id = uk_to_targetId_prc.get(uk)
+                if not resolved_id and uk:
+                    # Sequence often differs between orgs: match without it if only one fits
+                    candidates = prc_no_seq_to_target_ids.get(uk.rsplit("|", 1)[0], [])
+                    if len(candidates) == 1:
+                        resolved_id = candidates[0]
+                        print(f"ℹ️ Matched related component '{uk}' ignoring Sequence.")
             elif ref_id.startswith("0y7"):
                 pcg_code = uk.replace("PCG::", "") if uk else None
-                resolved_id = uk_to_targetId_pcg.get(pcg_code)    
+                resolved_id = uk_to_targetId_pcg.get(pcg_code) if pcg_code else None
+                if not resolved_id:
+                    name_key = legacy_to_pcg_name.get(ref_id)
+                    candidates = pcg_name_to_target_ids.get(name_key, []) if name_key else []
+                    if len(candidates) == 1:
+                        resolved_id = candidates[0]
+                    elif len(candidates) > 1:
+                        print(f"⚠️ {len(candidates)} groups named '{name_key}' in target; can't tell which one.")
+                    uk = uk or (f"group '{name_key}'" if name_key else None)
 
             if resolved_id:
                 row["ReferenceObjectId"] = resolved_id
@@ -471,7 +524,7 @@ def main():
                 else:
                     new_count += 1
             else:
-                print(f"⚠️ Could not resolve ReferenceObjectId: {ref_id} → UK: {uk}")
+                print(f"⚠️ Could not resolve ReferenceObjectId: {ref_id} → {uk} (not found in target org)")
                 import_failed = True
 
         print(f"📊 {new_count} new ExpressionSetConstraintObj records created.")
