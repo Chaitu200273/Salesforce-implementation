@@ -13,6 +13,7 @@ on:
           - JTLDev
           - JTLQA
           - JTLUAT
+          - PROD
       targetOrg:
         description: Target Org
         type: choice
@@ -24,6 +25,7 @@ on:
           - JTLDev
           - JTLQA
           - JTLUAT
+          - PROD
       developerName:
         description: CML Developer Name(s), comma-separated for several
         type: string
@@ -104,7 +106,7 @@ jobs:
       # Each org's SFDX auth URL comes from a repository secret:
       #   DEVRC  -> DEVRC_AUTH_URL     JTLDev -> JTLDEV_AUTH_URL
       #   DEVPRO -> DEVPRO_AUTH_URL    JTLQA  -> JTLQA_AUTH_URL
-      #                                JTLUAT -> JTLUAT_AUTH_URL
+      #   PROD   -> PROD_AUTH_URL      JTLUAT -> JTLUAT_AUTH_URL
       - name: Authenticate Source and Target Orgs
         env:
           SOURCE_ORG: ${{ inputs.sourceOrg }}
@@ -114,6 +116,7 @@ jobs:
           JTLDEV_AUTH_URL: ${{ secrets.JTLDEV_AUTH_URL }}
           JTLQA_AUTH_URL: ${{ secrets.JTLQA_AUTH_URL }}
           JTLUAT_AUTH_URL: ${{ secrets.JTLUAT_AUTH_URL }}
+          PROD_AUTH_URL: ${{ secrets.PROD_AUTH_URL }}
         run: |
           login_org() {
             local ORG="$1" ALIAS="$2" SECRET_NAME AUTH_URL AUTH_FILE
@@ -123,6 +126,7 @@ jobs:
               JTLDev) SECRET_NAME=JTLDEV_AUTH_URL ;;
               JTLQA)  SECRET_NAME=JTLQA_AUTH_URL ;;
               JTLUAT) SECRET_NAME=JTLUAT_AUTH_URL ;;
+              PROD)   SECRET_NAME=PROD_AUTH_URL ;;
               *) echo "::error::No auth secret mapped for org '$ORG'."; return 1 ;;
             esac
             AUTH_URL="${!SECRET_NAME}"
